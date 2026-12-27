@@ -1,0 +1,472 @@
+# Builds the Nova app. Save this in your GitHub repository as
+# .github/workflows/build.yml  and GitHub makes Nova.apk under Releases.
+name: Build Nova
+on: [push, workflow_dispatch]
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Write the app
+        run: |
+          set -eu
+          mkdir -p src assets res/drawable
+          cat > AndroidManifest.xml <<'NOVA_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android"
+              package="app.nova.launcher" android:versionCode="1" android:versionName="1.0">
+            <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="33"/>
+            <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW"/>
+            <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+            <queries><package android:name="com.mojang.minecraftpe"/></queries>
+            <application android:label="Nova" android:icon="@drawable/icon"
+                android:theme="@android:style/Theme.Material.NoActionBar">
+              <activity android:name=".MainActivity" android:exported="true">
+                <intent-filter>
+                  <action android:name="android.intent.action.MAIN"/>
+                  <category android:name="android.intent.category.LAUNCHER"/>
+                </intent-filter>
+              </activity>
+              <service android:name=".OverlayService" android:exported="false"/>
+              <provider android:name=".PackProvider" android:authorities="app.nova.launcher.pack"
+                  android:exported="false" android:grantUriPermissions="true"/>
+            </application>
+          </manifest>
+          NOVA_EOF
+          cat > src/MainActivity.java <<'NOVA_EOF'
+          package app.nova.launcher;
+
+          import android.app.Activity;
+          import android.content.ActivityNotFoundException;
+          import android.content.Intent;
+          import android.content.SharedPreferences;
+          import android.graphics.Color;
+          import android.net.Uri;
+          import android.os.Bundle;
+          import android.provider.Settings;
+          import android.view.Gravity;
+          import android.widget.Button;
+          import android.widget.LinearLayout;
+          import android.widget.ScrollView;
+          import android.widget.Switch;
+          import android.widget.TextView;
+          import android.widget.Toast;
+
+          public class MainActivity extends Activity {
+            static final String MINECRAFT = "com.mojang.minecraftpe";
+            static final String[] COLOR_NAMES = {"Aqua", "Green", "Red", "Gold", "Pink", "White"};
+            static final int[] COLORS = {0xFF5CE1FF, 0xFF6BE675, 0xFFFF6B6B, 0xFFFFC24B, 0xFFFF8AD8, 0xFFFFFFFF};
+
+            private SharedPreferences prefs;
+            private LinearLayout page;
+            private TextView title;
+
+            @Override protected void onCreate(Bundle saved) {
+              super.onCreate(saved);
+              prefs = getSharedPreferences("nova", MODE_PRIVATE);
+              page = new LinearLayout(this);
+              page.setOrientation(LinearLayout.VERTICAL);
+              page.setPadding(dp(24), dp(32), dp(24), dp(32));
+
+              title = text("NOVA", 34, color(prefs));
+              title.setGravity(Gravity.CENTER);
+              text("Launcher and overlay for Minecraft", 15, 0xFFB8C0D8).setGravity(Gravity.CENTER);
+
+              button("Play Minecraft", new Runnable() { public void run() { play(); } });
+              button("Stop overlay", new Runnable() { public void run() {
+                stopService(new Intent(MainActivity.this, OverlayService.class));
+              } });
+
+              text("Overlay", 20, Color.WHITE);
+              toggle("Clock", "clock", true);
+              toggle("Play time", "playtime", true);
+              toggle("Battery", "battery", true);
+              toggle("Battery temperature", "temp", true);
+              toggle("Stopwatch (tap the overlay)", "stopwatch", false);
+              toggle("Crosshair", "crosshair", false);
+
+              final Button colorButton = button("", null);
+              colorButton.setText("Color: " + COLOR_NAMES[colorIndex(prefs)]);
+              colorButton.setOnClickListener(v -> {
+                int next = (colorIndex(prefs) + 1) % COLORS.length;
+                prefs.edit().putInt("color", next).apply();
+                colorButton.setText("Color: " + COLOR_NAMES[next]);
+                title.setTextColor(COLORS[next]);
+              });
+
+              text("Add-on", 20, Color.WHITE);
+              button("Install Nova add-on", new Runnable() { public void run() { installPack(); } });
+              text("Optional. Sends the Nova mod menu to Minecraft, then you turn it on under Behavior Packs.", 14, 0xFFB8C0D8);
+
+              ScrollView scroll = new ScrollView(this);
+              scroll.setBackgroundColor(0xFF101833);
+              scroll.addView(page);
+              setContentView(scroll);
+            }
+
+            static int colorIndex(SharedPreferences p) {
+              int i = p.getInt("color", 0);
+              return i >= 0 && i < COLORS.length ? i : 0;
+            }
+
+            static int color(SharedPreferences p) { return COLORS[colorIndex(p)]; }
+
+            private void play() {
+              if (!Settings.canDrawOverlays(this)) {
+                say("Allow Nova to display over other apps, then press Play again");
+                startActivity(new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:" + getPackageName())));
+                return;
+              }
+              Intent game = getPackageManager().getLaunchIntentForPackage(MINECRAFT);
+              if (game == null) {
+                say("The official Minecraft app was not found on this phone");
+                return;
+              }
+              startForegroundService(new Intent(this, OverlayService.class));
+              startActivity(game);
+            }
+
+            private void installPack() {
+              Uri uri = Uri.parse("content://app.nova.launcher.pack/NovaClient.mcpack");
+              String[] types = {"application/octet-stream", "application/zip", "application/mcpack", null};
+              for (String type : types) {
+                Intent i = new Intent(Intent.ACTION_VIEW);
+                if (type == null) i.setData(uri); else i.setDataAndType(uri, type);
+                i.setPackage(MINECRAFT);
+                i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                try {
+                  startActivity(i);
+                  return;
+                } catch (ActivityNotFoundException e) {
+                  // This file type is not accepted, so try the next one.
+                }
+              }
+              say("Minecraft on this phone does not accept add-on files");
+            }
+
+            private void toggle(String label, final String key, boolean on) {
+              Switch s = new Switch(this);
+              s.setText(label);
+              s.setTextSize(17);
+              s.setTextColor(Color.WHITE);
+              s.setMinHeight(dp(48));
+              s.setChecked(prefs.getBoolean(key, on));
+              s.setOnCheckedChangeListener((v, checked) -> prefs.edit().putBoolean(key, checked).apply());
+              page.addView(s);
+            }
+
+            private Button button(String label, final Runnable action) {
+              Button b = new Button(this);
+              b.setText(label);
+              b.setMinHeight(dp(52));
+              if (action != null) b.setOnClickListener(v -> action.run());
+              page.addView(b);
+              return b;
+            }
+
+            private TextView text(String value, int size, int color) {
+              TextView t = new TextView(this);
+              t.setText(value);
+              t.setTextSize(size);
+              t.setTextColor(color);
+              t.setPadding(0, dp(12), 0, dp(6));
+              page.addView(t);
+              return t;
+            }
+
+            private void say(String message) { Toast.makeText(this, message, Toast.LENGTH_LONG).show(); }
+
+            private int dp(int n) { return Math.round(n * getResources().getDisplayMetrics().density); }
+          }
+          NOVA_EOF
+          cat > src/OverlayService.java <<'NOVA_EOF'
+          package app.nova.launcher;
+
+          import android.app.Notification;
+          import android.app.NotificationChannel;
+          import android.app.NotificationManager;
+          import android.app.PendingIntent;
+          import android.app.Service;
+          import android.content.Context;
+          import android.content.Intent;
+          import android.content.IntentFilter;
+          import android.content.SharedPreferences;
+          import android.graphics.Canvas;
+          import android.graphics.Paint;
+          import android.graphics.PixelFormat;
+          import android.os.BatteryManager;
+          import android.os.Build;
+          import android.os.Handler;
+          import android.os.IBinder;
+          import android.os.Looper;
+          import android.os.SystemClock;
+          import android.provider.Settings;
+          import android.view.Gravity;
+          import android.view.MotionEvent;
+          import android.view.View;
+          import android.view.WindowManager;
+          import android.widget.TextView;
+          import java.text.SimpleDateFormat;
+          import java.util.Date;
+          import java.util.Locale;
+
+          public class OverlayService extends Service {
+            static final String STOP = "stop";
+            private final Handler handler = new Handler(Looper.getMainLooper());
+            private WindowManager windows;
+            private SharedPreferences prefs;
+            private TextView panel;
+            private WindowManager.LayoutParams panelPos;
+            private View crosshair;
+            private long startedAt;
+            private long watchStart;
+            private long watchTotal;
+            private boolean watchRunning;
+
+            private final Runnable tick = new Runnable() {
+              @Override public void run() {
+                refresh();
+                handler.postDelayed(this, 1000);
+              }
+            };
+
+            @Override public IBinder onBind(Intent intent) { return null; }
+
+            @Override public int onStartCommand(Intent intent, int flags, int id) {
+              startForeground(1, notification());
+              if ((intent != null && STOP.equals(intent.getAction())) || !Settings.canDrawOverlays(this)) {
+                stopForeground(true);
+                stopSelf();
+                return START_NOT_STICKY;
+              }
+              if (panel == null) {
+                windows = (WindowManager) getSystemService(Context.WINDOW_SERVICE);
+                prefs = getSharedPreferences("nova", MODE_PRIVATE);
+                startedAt = SystemClock.elapsedRealtime();
+                showPanel();
+                handler.post(tick);
+              }
+              return START_NOT_STICKY;
+            }
+
+            private Notification notification() {
+              NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+              nm.createNotificationChannel(new NotificationChannel("overlay", "Overlay", NotificationManager.IMPORTANCE_LOW));
+              PendingIntent stop = PendingIntent.getService(this, 0,
+                  new Intent(this, OverlayService.class).setAction(STOP), PendingIntent.FLAG_IMMUTABLE);
+              return new Notification.Builder(this, "overlay")
+                  .setSmallIcon(android.R.drawable.star_on)
+                  .setContentTitle("Nova overlay is on")
+                  .setContentText("Tap to turn it off")
+                  .setContentIntent(stop)
+                  .setOngoing(true)
+                  .build();
+            }
+
+            private WindowManager.LayoutParams window(int width, int height, int extraFlags) {
+              return new WindowManager.LayoutParams(width, height,
+                  WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                  WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE | extraFlags,
+                  PixelFormat.TRANSLUCENT);
+            }
+
+            private void showPanel() {
+              panel = new TextView(this);
+              panel.setTextSize(13);
+              panel.setPadding(dp(8), dp(4), dp(8), dp(4));
+              panel.setBackgroundColor(0x88000000);
+              int wrap = WindowManager.LayoutParams.WRAP_CONTENT;
+              panelPos = window(wrap, wrap, 0);
+              panelPos.gravity = Gravity.TOP | Gravity.LEFT;
+              panelPos.x = prefs.getInt("x", dp(12));
+              panelPos.y = prefs.getInt("y", dp(12));
+              panel.setOnTouchListener(new View.OnTouchListener() {
+                private float downX, downY;
+                private int fromX, fromY;
+                private boolean moved;
+                @Override public boolean onTouch(View v, MotionEvent e) {
+                  switch (e.getActionMasked()) {
+                    case MotionEvent.ACTION_DOWN:
+                      downX = e.getRawX(); downY = e.getRawY();
+                      fromX = panelPos.x; fromY = panelPos.y;
+                      moved = false;
+                      return true;
+                    case MotionEvent.ACTION_MOVE:
+                      float dx = e.getRawX() - downX, dy = e.getRawY() - downY;
+                      if (Math.abs(dx) + Math.abs(dy) > dp(8)) moved = true;
+                      if (moved) {
+                        panelPos.x = Math.max(0, fromX + Math.round(dx));
+                        panelPos.y = Math.max(0, fromY + Math.round(dy));
+                        windows.updateViewLayout(panel, panelPos);
+                      }
+                      return true;
+                    case MotionEvent.ACTION_UP:
+                      if (moved) prefs.edit().putInt("x", panelPos.x).putInt("y", panelPos.y).apply();
+                      else if (prefs.getBoolean("stopwatch", false)) tapStopwatch();
+                      return true;
+                    default:
+                      return false;
+                  }
+                }
+              });
+              windows.addView(panel, panelPos);
+            }
+
+            // First tap starts it, second tap stops it, third tap clears it.
+            private void tapStopwatch() {
+              long now = SystemClock.elapsedRealtime();
+              if (watchRunning) { watchTotal = now - watchStart; watchRunning = false; }
+              else if (watchTotal > 0) watchTotal = 0;
+              else { watchStart = now; watchRunning = true; }
+              refresh();
+            }
+
+            private void refresh() {
+              long now = SystemClock.elapsedRealtime();
+              StringBuilder s = new StringBuilder("NOVA");
+              if (prefs.getBoolean("clock", true)) add(s, new SimpleDateFormat("HH:mm", Locale.US).format(new Date()));
+              if (prefs.getBoolean("playtime", true)) add(s, "Played " + time(now - startedAt));
+              Intent b = registerReceiver(null, new IntentFilter(Intent.ACTION_BATTERY_CHANGED));
+              if (b != null) {
+                int level = b.getIntExtra(BatteryManager.EXTRA_LEVEL, 0);
+                int scale = Math.max(1, b.getIntExtra(BatteryManager.EXTRA_SCALE, 100));
+                if (prefs.getBoolean("battery", true)) add(s, "Battery " + level * 100 / scale + "%");
+                if (prefs.getBoolean("temp", true)) add(s, b.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, 0) / 10 + "\u00B0C");
+              }
+              if (prefs.getBoolean("stopwatch", false)) add(s, "Timer " + time(watchRunning ? now - watchStart : watchTotal));
+              panel.setText(s.toString());
+              panel.setTextColor(MainActivity.color(prefs));
+
+              boolean wanted = prefs.getBoolean("crosshair", false);
+              if (wanted && crosshair == null) showCrosshair();
+              if (!wanted && crosshair != null) { windows.removeView(crosshair); crosshair = null; }
+              if (crosshair != null) crosshair.invalidate();
+            }
+
+            private static void add(StringBuilder s, String part) { s.append("  ").append(part); }
+
+            private static String time(long ms) {
+              long t = ms / 1000;
+              return t >= 3600
+                  ? String.format(Locale.US, "%d:%02d:%02d", t / 3600, t / 60 % 60, t % 60)
+                  : String.format(Locale.US, "%d:%02d", t / 60, t % 60);
+            }
+
+            private void showCrosshair() {
+              final Paint paint = new Paint();
+              crosshair = new View(this) {
+                @Override protected void onDraw(Canvas c) {
+                  paint.setColor(MainActivity.color(prefs));
+                  paint.setStrokeWidth(dp(2));
+                  float w = getWidth(), h = getHeight();
+                  c.drawLine(w / 2, 0, w / 2, h, paint);
+                  c.drawLine(0, h / 2, w, h / 2, paint);
+                }
+              };
+              WindowManager.LayoutParams p = window(dp(20), dp(20),
+                  WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+                      | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
+                      | WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS);
+              p.gravity = Gravity.CENTER;
+              p.alpha = 0.7f; // Android only lets touches through an overlay at 0.8 or less.
+              if (Build.VERSION.SDK_INT >= 28) {
+                p.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
+              }
+              windows.addView(crosshair, p);
+            }
+
+            @Override public void onDestroy() {
+              handler.removeCallbacks(tick);
+              if (panel != null) windows.removeView(panel);
+              if (crosshair != null) windows.removeView(crosshair);
+              super.onDestroy();
+            }
+
+            private int dp(int n) { return Math.round(n * getResources().getDisplayMetrics().density); }
+          }
+          NOVA_EOF
+          cat > src/PackProvider.java <<'NOVA_EOF'
+          package app.nova.launcher;
+
+          import android.content.ContentProvider;
+          import android.content.ContentValues;
+          import android.database.Cursor;
+          import android.database.MatrixCursor;
+          import android.net.Uri;
+          import android.os.ParcelFileDescriptor;
+          import android.provider.OpenableColumns;
+          import java.io.File;
+          import java.io.FileNotFoundException;
+          import java.io.FileOutputStream;
+          import java.io.IOException;
+          import java.io.InputStream;
+          import java.io.OutputStream;
+
+          // Hands the add-on file inside this app to Minecraft. It can only ever share that one file.
+          public class PackProvider extends ContentProvider {
+            static final String FILE = "NovaClient.mcpack";
+
+            @Override public boolean onCreate() { return true; }
+
+            private synchronized File pack() throws IOException {
+              File out = new File(getContext().getCacheDir(), FILE);
+              try (InputStream in = getContext().getAssets().open(FILE); OutputStream o = new FileOutputStream(out)) {
+                byte[] buf = new byte[8192];
+                int n;
+                while ((n = in.read(buf)) > 0) o.write(buf, 0, n);
+              }
+              return out;
+            }
+
+            @Override public ParcelFileDescriptor openFile(Uri uri, String mode) throws FileNotFoundException {
+              try {
+                return ParcelFileDescriptor.open(pack(), ParcelFileDescriptor.MODE_READ_ONLY);
+              } catch (IOException e) {
+                throw new FileNotFoundException(e.getMessage());
+              }
+            }
+
+            @Override public Cursor query(Uri uri, String[] columns, String where, String[] args, String order) {
+              if (columns == null) columns = new String[] {OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE};
+              Object[] row = new Object[columns.length];
+              for (int i = 0; i < columns.length; i++) {
+                if (OpenableColumns.DISPLAY_NAME.equals(columns[i])) row[i] = FILE;
+                if (OpenableColumns.SIZE.equals(columns[i])) {
+                  try { row[i] = pack().length(); } catch (IOException e) { row[i] = null; }
+                }
+              }
+              MatrixCursor c = new MatrixCursor(columns);
+              c.addRow(row);
+              return c;
+            }
+
+            @Override public String getType(Uri uri) { return "application/octet-stream"; }
+            @Override public Uri insert(Uri uri, ContentValues values) { return null; }
+            @Override public int delete(Uri uri, String where, String[] args) { return 0; }
+            @Override public int update(Uri uri, ContentValues values, String where, String[] args) { return 0; }
+          }
+          NOVA_EOF
+          echo iVBORw0KGgoAAAANSUhEUgAAAQAAAAEACAIAAADTED8xAAAFMElEQVR4Xu3a223cVhRAUdsV6NN9OECaSLlpIkCKCgIHghBJY3LIe/nYa31zSEk4e+4h7K8v3398gapv1V8c/iUA0gRAmgBIEwBpAiBNAKQJgDQBkCYA0gRAmgBIEwBpAiBNAKQJgDQBkCYA0gRAmgBIEwBpAiBNAKQJgDQBkCYA0gRAmgAO9sdffx/8E7QJgDQBHOnn179D4EACIE0ApAmANAEc5u3q7zXgKAIgTQCkCeAY73ceW9AhBECaAEgTAGkCOMBn677XgPkEQJoASBPAbI/3HFvQZAIgTQCkCYA0AUy1ZMVfcg17EQBpAiBNAKQJYJ7ly/3yK9lIAKQJgDQBTLJ2q1l7Pc8RAGkCIE0ApAlghucW+uc+xSoCIE0ApAlguC2bzJbPsoQASBMAaQIgTQBjbV/it9+BBwRAmgBIE8BAe20ve92H9wRAmgBIEwBpAhhl38V937vxSgCkCYA0AQwxYmMZcU8EQJoASBMAaQLY37hlfdydswRAmgBIE8DORm8po+9fIwDSBECaAEgTwJ7mLOhznhIhANIEQJoASBPAbmau5jOfdW8CIE0ApAlgH/N3kvlPvCUBkCYA0gRAmgB2cNQ6ftRz70QApAmANAFsdewecuzTb0AApAmANAGQJoBNzrCCn+FnuC4BkPb15fuP9B9gvZN/4/75+2/rf6cuASx18rl/TwlLCOCRyw39Z8TwGQF84DZz71j4JQH858ZD71h4oB5AcO4dC28VAzD0D9TeFkIBmPtVIiXcPABDv4sbx3DPAMz9IPcr4T4BGPrJ7hHDtQMw9Cdx3RguGYC5P63LlXCZAAz95VwihrMHYO5v4MwlnDEAQ39jZ4vhRAGY+5STlHBwAIaeL1+OjOGYAMw9H5p/LMwLwNCzypwYhgdg7tloaAlDAjD0DLJ7DEMCeEsMbLT70L81PIBXSmCVoXP/al4AjgV+ac7QH3MCfMixQPHfAcTA/C/7Dx2zAj3mWLixk8z9we8Ay4nhBs429Cd6B1hOCZdz5rm/zAngbeFaLjH0lzwBlHBml5v7a58AYjiD6w79fU6Az3hhGOQeQ3//AF4pYRf3m/sbrkC/JIZVbjz0oRPA28JakbkvngBi+Ext6OsngBJ+Ks+9E+CRG78tGPr/OeN/hjuP25Rg7j8jgKUuF4OhX0IAq528BHO/igA2OUkMhv5p357+JNyAADY5w1fvGX6G6xIAaQIgTQCkCWCrY1fwY59+AwIgTQCkCWAHR+0hRz33TgRAmgBIEwBpAtjH/HV8/hNvSQCkCYA0Aexm5k4y81n3JgDSBECaAEgTwJ7mrOZznhIhANIEQJoASBPAzkYv6KPvXyMA0gRAmgD2N25LGXfnLAGQJgDSBECaAIYYsayPuCcCIE0ApAlglH03ln3vxisBkCYA0gRAmgAG2mtx3+s+vCcA0gRAmgDG2r69bL8DDwiANAGQJgDSBDDcliV+y2dZQgCkCYA0Aczw3Cbz3KdYRQCkCYA0AZAmgEnWLvRrr+c5AiBNAKQJYJ7lW83yK9lIAKQJgDQBkCaAqZYs90uuYS8CIE0ApAmANAHM9njF9wIwmQBIEwBpAjjAZ3uO/Wc+AZAmANIEQJoAjvF+3fcCcAgBkCYA0gRwmLc7j/3nKAIgTQCkCYA0ARzp5+rvBeBAAiDt68v3H+k/AG1OANIEQJoASBMAaQIgTQCkCYA0AZAmANIEQJoASBMAaQIgTQCkCYA0AZAmANIEQJoASBMAaQIgTQCkCYA0AZAmANIEQNo/HqccHbFFX/kAAAAASUVORK5CYII= | base64 -d > res/drawable/icon.png
+          echo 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 | base64 -d > assets/NovaClient.mcpack
+      - name: Build the APK
+        run: |
+          set -eu
+          if [ -n "${JAVA_HOME_21_X64:-}" ]; then export JAVA_HOME="$JAVA_HOME_21_X64" PATH="$JAVA_HOME_21_X64/bin:$PATH"; fi
+          JAR=$(ls "$ANDROID_HOME"/platforms/*/android.jar | sort -V | tail -1)
+          AAPT=$(ls "$ANDROID_HOME"/build-tools/*/aapt2 | sort -V | tail -1)
+          export PATH="$(dirname "$AAPT"):$PATH"
+          aapt2 compile --dir res -o res.zip
+          aapt2 link -I "$JAR" --manifest AndroidManifest.xml -A assets -o base.apk res.zip
+          mkdir -p classes dex
+          javac -source 8 -target 8 -encoding UTF-8 -classpath "$JAR" -d classes src/*.java
+          d8 --lib "$JAR" --min-api 26 --output dex $(find classes -name '*.class')
+          zip -j base.apk dex/classes.dex
+          zipalign -p -f 4 base.apk Nova.apk
+          keytool -genkeypair -keystore key.jks -storepass novanova -alias nova -keyalg RSA -validity 10000 -dname CN=Nova
+          apksigner sign --ks key.jks --ks-pass pass:novanova Nova.apk
+          apksigner verify Nova.apk
+      - name: Publish the APK
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "v${{ github.run_number }}" Nova.apk --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "Nova ${{ github.run_number }}" --notes "Tap Nova.apk to download it."
